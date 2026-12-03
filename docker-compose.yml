@@ -1,0 +1,10 @@
+services:
+  bypass-bot:
+    build: .
+    container_name: bypass-shortlinks-bot
+    restart: unless-stopped
+    shm_size: "512mb"
+    env_file:
+      - .env
+    ports:
+      - "${PORT:-8080}:8080"

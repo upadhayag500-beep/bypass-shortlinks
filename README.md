@@ -197,6 +197,19 @@ Full 55-repository credit reference catalog: **[REFERENCES.md](REFERENCES.md)**
 
 ---
 
+## 🤖 Telegram Bot Edition (Hybrid HTTP + Userscript Engine)
+
+Want to bypass shortlinks directly inside **Telegram** (Private DM, Groups, Forwarded Movie/Course Posts, and Inline Mode)?
+
+This repository includes a ready-to-deploy **Hybrid Telegram Bot** in [`bot/`](bot/README.md) powered by:
+* ⚡ **Tier 1 Fast HTTP / AdLinkFly / Base64 Engine** (`0.2s – 3s` response time)
+* 🌐 **Tier 2 Headless Playwright Browser** running this repo's `extra_bypasses/*.js` userscripts automatically
+* 🐳 **1-Click Docker / Render / Koyeb / Railway / VPS support** (`Dockerfile`, `docker-compose.yml`, `render.yaml`)
+
+👉 **[Read the Telegram Bot Setup & Deployment Guide →](bot/README.md)**
+
+---
+
 ## ⚖️ License
 
 This project is dedicated to the public domain under the **Unlicense**. See [LICENSE](LICENSE) for details.

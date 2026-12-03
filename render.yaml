@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: bypass-shortlinks-telegram-bot
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: ENGINE_MODE
+        value: hybrid
+      - key: BROWSER_CONCURRENCY
+        value: "2"
+      - key: PORT
+        value: "8080"

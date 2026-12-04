@@ -3,8 +3,29 @@ services:
     build: .
     container_name: bypass-shortlinks-bot
     restart: unless-stopped
-    shm_size: "512mb"
+    shm_size: "1gb"
     env_file:
       - .env
+    volumes:
+      # Persists SQLite VIP/Payment database & 200GB SSD Video Hot-Cache across restarts!
+      - ./data:/app/data
     ports:
       - "${PORT:-8080}:8080"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "25m"
+        max-file: "3"
+
+  # OPTIONAL: Uncomment below (and set TELEGRAM_API_BASE_URL=http://telegram-bot-api:8081 in .env)
+  # to enable 2,000 MB (2 GB) Video-to-Link support via official Local Telegram Bot API Server!
+  # telegram-bot-api:
+  #   image: aiogram/telegram-bot-api:latest
+  #   container_name: telegram-bot-api
+  #   restart: unless-stopped
+  #   environment:
+  #     TELEGRAM_API_ID: "${TELEGRAM_API_ID}"
+  #     TELEGRAM_API_HASH: "${TELEGRAM_API_HASH}"
+  #     TELEGRAM_LOCAL: "1"
+  #   volumes:
+  #     - ./data/tg-bot-api:/var/lib/telegram-bot-api

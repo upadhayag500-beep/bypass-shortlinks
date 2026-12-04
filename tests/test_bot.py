@@ -224,8 +224,12 @@ async def test_hybrid_engine_against_mock_shorteners() -> None:
 
 
 @pytest.mark.asyncio
-async def test_web_dashboard_and_api_endpoints() -> None:
-    cfg = BotConfig(engine_mode="http")
+async def test_web_dashboard_and_api_endpoints(tmp_path) -> None:
+    cfg = BotConfig(
+        engine_mode="http",
+        database_path=tmp_path / "bot.db",
+        video_cache_dir=tmp_path / "video_cache",
+    )
     engine = BypassEngine(cfg)
     ws = BotWebServer(cfg, engine)
     server = TestServer(ws.create_web_app())
@@ -262,12 +266,17 @@ async def test_web_dashboard_and_api_endpoints() -> None:
 
 
 @pytest.mark.asyncio
-async def test_telegram_bot_dm_and_group_handlers() -> None:
+async def test_telegram_bot_dm_and_group_handlers(tmp_path) -> None:
     from unittest.mock import AsyncMock, MagicMock
     from telegram.constants import ChatType
     from bot.telegram_bot import TelegramBypassBot
 
-    cfg = BotConfig(bot_token="123456:FAKE_TOKEN_FOR_TESTS", engine_mode="http")
+    cfg = BotConfig(
+        bot_token="123456:FAKE_TOKEN_FOR_TESTS",
+        engine_mode="http",
+        database_path=tmp_path / "tg_bot.db",
+        video_cache_dir=tmp_path / "video_cache",
+    )
     engine = BypassEngine(cfg)
     bot_wrap = TelegramBypassBot(cfg, engine)
 
@@ -345,4 +354,300 @@ async def test_telegram_bot_dm_and_group_handlers() -> None:
     grp_status_msg.edit_text.assert_awaited()
     assert target in grp_status_msg.edit_text.await_args.args[0]
 
+    bot_wrap.db.close()
     await engine.close()
+
+
+def test_free_vs_vip_daily_quotas(tmp_path) -> None:
+    from bot.database import BotDatabase
+
+    db = BotDatabase(tmp_path / "quota.db")
+    uid = 777001
+
+    # Free user gets exactly 3 bypasses/day
+    for expected_rem in (2, 1, 0):
+        ok, prof, rem = db.check_and_consume_bypass_quota(uid, count=1, free_limit=3, vip_limit=250)
+        assert ok is True
+        assert not prof.is_vip
+        assert rem == expected_rem
+
+    # 4th attempt on Free plan is blocked!
+    ok4, _prof4, rem4 = db.check_and_consume_bypass_quota(uid, count=1, free_limit=3, vip_limit=250)
+    assert ok4 is False
+    assert rem4 == 0
+
+    # Grant 30 days VIP -> immediately unlocks!
+    vip_prof = db.grant_vip_days(uid, 30)
+    assert vip_prof.is_vip is True
+    assert 29.9 <= vip_prof.vip_days_remaining <= 30.1
+
+    ok_vip, _p, rem_vip = db.check_and_consume_bypass_quota(uid, count=5, free_limit=3, vip_limit=250)
+    assert ok_vip is True
+    assert rem_vip == 250 - 8  # 3 earlier + 5 now = 8 used today
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_dynamic_expiring_qr_payment_and_idempotent_webhook(tmp_path) -> None:
+    import asyncio
+    import hashlib
+    import hmac
+    import json
+    from bot.database import BotDatabase
+    from bot.payments import RazorpayQRManager, generate_qr_png_bytes
+
+    qr_png = generate_qr_png_bytes("upi://pay?pa=merchant@upi&am=35.00")
+    captured_state = {"paid": False}
+
+    # Mock Razorpay API Server
+    rzp_app = web.Application()
+
+    async def create_qr(req: web.Request) -> web.Response:
+        body = await req.json()
+        assert body["usage"] == "single_use"
+        assert body["fixed_amount"] is True
+        assert body["payment_amount"] == 3500  # ₹35.00 locked
+        base = f"http://{req.host}"
+        return web.json_response(
+            {
+                "id": "qr_TEST999",
+                "image_url": f"{base}/qr_img.png",
+                "close_by": body["close_by"],
+                "status": "active",
+            }
+        )
+
+    async def qr_image(_req: web.Request) -> web.Response:
+        return web.Response(body=qr_png, content_type="image/png")
+
+    async def list_qr_payments(_req: web.Request) -> web.Response:
+        if not captured_state["paid"]:
+            return web.json_response({"entity": "collection", "count": 0, "items": []})
+        return web.json_response(
+            {
+                "entity": "collection",
+                "count": 1,
+                "items": [
+                    {
+                        "id": "pay_LIVE_ABC123",
+                        "status": "captured",
+                        "amount": 3500,
+                        "qr_code_id": "qr_TEST999",
+                    }
+                ],
+            }
+        )
+
+    rzp_app.router.add_post("/payments/qr_codes", create_qr)
+    rzp_app.router.add_get("/qr_img.png", qr_image)
+    rzp_app.router.add_get("/payments/qr_codes/qr_TEST999/payments", list_qr_payments)
+
+    rzp_server = TestServer(rzp_app)
+    await rzp_server.start_server()
+
+    db = BotDatabase(tmp_path / "pay.db")
+    cfg = BotConfig(
+        vip_price_inr=35,
+        vip_duration_days=30,
+        qr_expiry_seconds=300,
+        razorpay_key_id="rzp_test_key",
+        razorpay_key_secret="rzp_test_secret",
+        razorpay_webhook_secret="whsec_top_secret",
+        database_path=tmp_path / "pay.db",
+        video_cache_dir=tmp_path / "vcache",
+    )
+    mgr = RazorpayQRManager(cfg, db, api_base=f"http://127.0.0.1:{rzp_server.port}")
+
+    paid_notifications = []
+
+    async def _on_paid(order, prof) -> None:
+        paid_notifications.append((order["order_id"], prof.user_id))
+
+    mgr.set_callbacks(on_paid=_on_paid)
+
+    try:
+        # 1. Create ₹35 Dynamic QR Order
+        qr_order = await mgr.create_vip_qr(user_id=5005, username="ankit")
+        assert qr_order.amount_inr == 35
+        assert qr_order.qr_id == "qr_TEST999"
+        assert qr_order.qr_png_bytes is not None and len(qr_order.qr_png_bytes) > 100
+
+        # 2. Before user pays -> status is 'pending', user is NOT VIP
+        st1, _, _ = await mgr.check_and_verify_order(qr_order.order_id)
+        assert st1 == "pending"
+        assert db.upsert_user(5005).is_vip is False
+
+        # 3. User pays ₹35 on GPay -> Razorpay Webhook fires!
+        captured_state["paid"] = True
+        webhook_payload = json.dumps(
+            {
+                "event": "qr_code.credited",
+                "payload": {
+                    "qr_code": {"entity": {"id": "qr_TEST999"}},
+                    "payment": {
+                        "entity": {
+                            "id": "pay_LIVE_ABC123",
+                            "status": "captured",
+                            "amount": 3500,
+                            "qr_code_id": "qr_TEST999",
+                        }
+                    },
+                },
+            }
+        ).encode("utf-8")
+        valid_sig = hmac.new(b"whsec_top_secret", webhook_payload, hashlib.sha256).hexdigest()
+
+        # Invalid signature MUST be rejected
+        bad_ok, _ = await mgr.handle_razorpay_webhook(webhook_payload, "invalid_sig")
+        assert bad_ok is False
+        assert db.upsert_user(5005).is_vip is False
+
+        # Valid HMAC signature activates VIP!
+        good_ok, _ = await mgr.handle_razorpay_webhook(webhook_payload, valid_sig)
+        assert good_ok is True
+        prof_after = db.upsert_user(5005)
+        assert prof_after.is_vip is True
+        assert 29.9 <= prof_after.vip_days_remaining <= 30.1
+        assert len(paid_notifications) == 1
+
+        # 4. CRITICAL IDEMPOTENCY CHECK: User ALSO clicks [Verify Now] AND webhook retries!
+        # Must NOT double-credit 60 days! Must stay ~30 days!
+        st2, _, _ = await mgr.check_and_verify_order(qr_order.order_id)
+        assert st2 == "paid_already"
+        await mgr.handle_razorpay_webhook(webhook_payload, valid_sig)
+        prof_still = db.upsert_user(5005)
+        assert 29.9 <= prof_still.vip_days_remaining <= 30.1
+        assert len(paid_notifications) == 1
+    finally:
+        db.close()
+        await rzp_server.close()
+
+
+@pytest.mark.asyncio
+async def test_video_to_link_range_streaming_check_and_dmca_takedown(tmp_path) -> None:
+    from bot.database import BotDatabase
+    from bot.video_stream import VideoStreamManager
+
+    cfg = BotConfig(
+        engine_mode="http",
+        database_path=tmp_path / "vid.db",
+        video_cache_dir=tmp_path / "video_cache",
+        max_video_cache_gb=1.0,
+    )
+    db = BotDatabase(cfg.database_path)
+    stream_mgr = VideoStreamManager(cfg, db)
+    engine = BypassEngine(cfg)
+    ws = BotWebServer(cfg, engine, db=db, stream_mgr=stream_mgr)
+
+    # Register a sample video & seed its SSD Hot-Cache file
+    rec = db.register_video(
+        uploader_id=9001,
+        file_id="FAKE_TG_FILE_ID",
+        file_unique_id="UNIQ_1",
+        file_name="lecture_demo.mp4",
+        mime_type="video/mp4",
+        file_size=100,
+        duration_sec=60,
+    )
+    sample_bytes = bytes(range(100))  # 100 deterministic bytes: 0..99
+    cache_path = stream_mgr.cache_file_path(rec.video_id)
+    cache_path.write_bytes(sample_bytes)
+
+    server = TestServer(ws.create_web_app())
+    await server.start_server()
+    base = f"http://127.0.0.1:{server.port}"
+
+    try:
+        async with httpx.AsyncClient() as client:
+            # 1. Public Video ID Check API
+            r_chk = await client.get(f"{base}/api/video/{rec.video_id}")
+            assert r_chk.status_code == 200
+            assert r_chk.json()["status"] == "active"
+            assert r_chk.json()["file_name"] == "lecture_demo.mp4"
+
+            # 2. Online Watch Player HTML
+            r_watch = await client.get(f"{base}/watch/{rec.video_id}")
+            assert r_watch.status_code == 200
+            assert rec.video_id in r_watch.text
+            assert "Play in VLC" in r_watch.text
+
+            # 3. HTTP 206 Partial Content Range Request (seeking in video player!)
+            r_range = await client.get(
+                f"{base}/dl/{rec.video_id}",
+                headers={"Range": "bytes=10-29"},
+            )
+            assert r_range.status_code == 206
+            assert r_range.headers["Content-Range"] == "bytes 10-29/100"
+            assert r_range.content == sample_bytes[10:30]
+
+            # 4. Public VPS Storage API check
+            r_st = await client.get(f"{base}/api/storage")
+            assert r_st.status_code == 200
+            st_json = r_st.json()
+            assert st_json["disk"]["total_gb"] > 0
+            assert st_json["video_cache"]["files_count"] == 1
+
+            # 5. Public DMCA Report submission + Admin Takedown!
+            r_dmca = await client.post(
+                f"{base}/api/dmca",
+                json={
+                    "video_id": rec.video_id,
+                    "contact": "legal@studio.example",
+                    "reason": "Unauthorized distribution of copyrighted material",
+                },
+            )
+            assert r_dmca.status_code == 200
+            assert r_dmca.json()["report_id"].startswith("DMCA-")
+
+            # Execute Admin Takedown + SSD Cache Eviction
+            db.takedown_video(rec.video_id, reason="Copyright claim verified")
+            stream_mgr.evict_cached_video(rec.video_id)
+            assert not cache_path.exists()
+
+            # 6. Both /watch and /dl now return HTTP 451 Unavailable For Legal Reasons!
+            r_watch_after = await client.get(f"{base}/watch/{rec.video_id}")
+            assert r_watch_after.status_code == 451
+            r_dl_after = await client.get(f"{base}/dl/{rec.video_id}")
+            assert r_dl_after.status_code == 451
+
+            # Public /check reflects 'dmca_removed'
+            r_chk_after = await client.get(f"{base}/api/video/{rec.video_id}")
+            assert r_chk_after.json()["status"] == "dmca_removed"
+    finally:
+        await engine.close()
+        db.close()
+        await server.close()
+
+
+@pytest.mark.asyncio
+async def test_inflight_stampede_deduplication() -> None:
+    """Verify 25 simultaneous requests for the same viral shortlink hit the origin ONLY ONCE."""
+    import asyncio
+
+    origin_hits = 0
+    app = web.Application()
+
+    async def slow_shortener(_req: web.Request) -> web.Response:
+        nonlocal origin_hits
+        origin_hits += 1
+        await asyncio.sleep(0.15)
+        raise web.HTTPFound("https://drive.google.com/file/d/viral_movie/view")
+
+    app.router.add_get("/viral", slow_shortener)
+    server = TestServer(app)
+    await server.start_server()
+    url = f"http://127.0.0.1:{server.port}/viral"
+
+    cfg = BotConfig(engine_mode="http")
+    engine = BypassEngine(cfg, allow_local=True)
+
+    try:
+        results = await asyncio.gather(*(engine.bypass_url(url) for _ in range(25)))
+        assert all(r.success for r in results)
+        assert all(r.final_url == "https://drive.google.com/file/d/viral_movie/view" for r in results)
+        # Origin shortener hit ONLY ONCE despite 25 concurrent callers!
+        assert origin_hits == 1
+        assert engine.stats["inflight_coalesced"] >= 20
+    finally:
+        await engine.close()
+        await server.close()

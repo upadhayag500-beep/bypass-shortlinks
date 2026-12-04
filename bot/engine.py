@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -96,11 +97,13 @@ class BypassEngine:
             allow_local=allow_local,
         )
         self.started_at = time.time()
+        self._inflight: Dict[str, asyncio.Future[BypassResult]] = {}
         self.stats = {
             "total_requests": 0,
             "successful": 0,
             "failed": 0,
             "cache_hits": 0,
+            "inflight_coalesced": 0,
             "http_solves": 0,
             "browser_solves": 0,
         }
@@ -141,6 +144,51 @@ class BypassEngine:
                     cached=True,
                 )
 
+            # In-flight stampede deduplication: if same URL is already being solved right now, share the result!
+            existing_fut = self._inflight.get(clean_url)
+            if existing_fut is not None and not existing_fut.done():
+                self.stats["inflight_coalesced"] += 1
+                shared = await asyncio.shield(existing_fut)
+                if shared.success:
+                    self.stats["successful"] += 1
+                else:
+                    self.stats["failed"] += 1
+                return BypassResult(
+                    original_url=clean_url,
+                    final_url=shared.final_url,
+                    success=shared.success,
+                    method=f"{shared.method} (shared)",
+                    elapsed_sec=time.perf_counter() - t0,
+                    hops=list(shared.hops),
+                    cached=True,
+                    error=shared.error,
+                )
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[BypassResult] = loop.create_future()
+        if use_cache:
+            self._inflight[clean_url] = fut
+
+        try:
+            res = await self._solve_url_core(clean_url, t0, use_cache=use_cache, on_progress=on_progress)
+            if not fut.done():
+                fut.set_result(res)
+            return res
+        except Exception as exc:
+            if not fut.done():
+                fut.set_exception(exc)
+            raise
+        finally:
+            if self._inflight.get(clean_url) is fut:
+                self._inflight.pop(clean_url, None)
+
+    async def _solve_url_core(
+        self,
+        clean_url: str,
+        t0: float,
+        use_cache: bool = True,
+        on_progress: ProgressCallback = None,
+    ) -> BypassResult:
         current_url = clean_url
         all_hops: List[str] = []
         methods_used: List[str] = []

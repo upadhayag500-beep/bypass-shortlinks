@@ -1,4 +1,4 @@
-"""Entrypoint for the Bypass Shortlinks Telegram Bot (`python -m bot`)."""
+"""Entrypoint for the All-in-One Bypass + Video-to-Link + Dynamic QR VIP Telegram Bot."""
 
 from __future__ import annotations
 
@@ -13,8 +13,11 @@ from typing import Optional
 from telegram import Update
 
 from bot.config import BotConfig
+from bot.database import BotDatabase
 from bot.engine import BypassEngine
+from bot.payments import RazorpayQRManager
 from bot.telegram_bot import TelegramBypassBot
+from bot.video_stream import VideoStreamManager
 from bot.web_server import BotWebServer
 
 
@@ -41,23 +44,42 @@ async def _run_cli_single(url: str, config: BotConfig) -> int:
 
 async def _run_service(config: BotConfig, web_only: bool = False) -> None:
     logger = logging.getLogger("bot.main")
+    db = BotDatabase(config.database_path)
     engine = BypassEngine(config)
+    stream_mgr = VideoStreamManager(config, db)
+    payment_mgr = RazorpayQRManager(config, db)
+
     tg_wrapper: Optional[TelegramBypassBot] = None
     tg_app = None
 
     if config.bot_token and not web_only:
-        tg_wrapper = TelegramBypassBot(config, engine)
+        tg_wrapper = TelegramBypassBot(
+            config=config,
+            engine=engine,
+            db=db,
+            stream_mgr=stream_mgr,
+            payment_mgr=payment_mgr,
+        )
         tg_app = tg_wrapper.build_application()
     else:
         logger.warning(
-            "BOT_TOKEN is not set yet. Running Web Dashboard & Health Server only on %s:%d. "
+            "BOT_TOKEN is not set yet. Running Web Dashboard, Video Streamer & Health Server on %s:%d. "
             "Add BOT_TOKEN to .env to connect Telegram!",
             config.host,
             config.port,
         )
 
-    web_server = BotWebServer(config, engine, tg_app=tg_app)
+    web_server = BotWebServer(
+        config=config,
+        engine=engine,
+        db=db,
+        stream_mgr=stream_mgr,
+        payment_mgr=payment_mgr,
+        tg_app=tg_app,
+        notify_admins_fn=tg_wrapper.notify_admins if tg_wrapper else None,
+    )
     await web_server.start()
+    payment_mgr.start_background_poller()
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -70,7 +92,7 @@ async def _run_service(config: BotConfig, web_only: bool = False) -> None:
     try:
         if tg_app is not None:
             await tg_app.initialize()
-            await tg_app.post_init(tg_app)  # Ensure commands & bot metadata are loaded
+            await tg_app.post_init(tg_app)
             await tg_app.start()
             web_server.telegram_connected = True
             web_server.bot_username = tg_app.bot.username
@@ -94,7 +116,8 @@ async def _run_service(config: BotConfig, web_only: bool = False) -> None:
 
         await stop_event.wait()
     finally:
-        logger.info("Shutting down Bypass Shortlinks Bot...")
+        logger.info("Shutting down Bypass & Video-to-Link Bot...")
+        await payment_mgr.stop_background_poller()
         if tg_app is not None:
             try:
                 if tg_app.updater is not None and tg_app.updater.running:
@@ -105,12 +128,13 @@ async def _run_service(config: BotConfig, web_only: bool = False) -> None:
                 logger.debug("Telegram shutdown warning: %s", exc)
         await web_server.stop()
         await engine.close()
+        db.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Bypass Shortlinks — Hybrid Telegram Bot")
+    parser = argparse.ArgumentParser(description="Bypass Shortlinks + Video-to-Link Telegram Bot")
     parser.add_argument("--url", help="Bypass a single URL from the CLI and print JSON output")
-    parser.add_argument("--web-only", action="store_true", help="Run only the web dashboard / API server")
+    parser.add_argument("--web-only", action="store_true", help="Run only the web dashboard / stream server")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable debug logging")
     args = parser.parse_args()
 
